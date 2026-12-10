@@ -8,5 +8,6 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY publishers.py .
+COPY direct_kafka.py .
 
 CMD ["python", "publishers.py"]

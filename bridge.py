@@ -1,45 +1,164 @@
 import json
+import sqlite3
+import threading
 import time
+from pathlib import Path
+
 import paho.mqtt.client as mqtt
 from confluent_kafka import Producer
 
-MQTT_BROKER = "localhost"
-MQTT_PORT = 1883
-KAFKA_BROKER = "localhost:9092"
 
-kafka_producer = Producer({'bootstrap.servers': KAFKA_BROKER})
+DB_PATH = Path(__file__).with_name("bridge_queue.sqlite3")
+BATCH_SIZE = 200
 
-def on_connect(client, userdata, flags, reason_code, properties):
-    print("[Bridge] Conectat la Mosquitto! Ascult toate topicurile...")
-    client.subscribe("#", qos=1)
+TOPICS = [
+    (f"{domain}.{zone}", 1)
+    for domain in ("traffic", "air", "weather")
+    for zone in ("z1", "z2", "z3")
+]
 
-def on_message(client, userdata, msg):
-    try:
-        payload = json.loads(msg.payload.decode('utf-8'))
-        payload["ts_bridge"] = int(time.time() * 1000)
-        
-        kafka_producer.produce(
-            topic=msg.topic,
-            key=payload["device_id"].encode('utf-8'),
-            value=json.dumps(payload).encode('utf-8')
+
+def open_database():
+    db = sqlite3.connect(DB_PATH, timeout=30)
+    db.execute("PRAGMA journal_mode=WAL")
+    db.execute(
+        """
+        CREATE TABLE IF NOT EXISTS outbox (
+            id INTEGER PRIMARY KEY,
+            topic TEXT NOT NULL,
+            device_id TEXT NOT NULL,
+            payload BLOB NOT NULL
         )
-        kafka_producer.poll(0)
-        print(f"[Bridge] Mutat in Kafka -> Senzor: {payload['device_id']} | Seq: {payload['seq']}")
-    except Exception as e:
-        print(f"[Eroare Bridge] {e}")
+        """
+    )
+    db.commit()
+    return db
+
+
+def forward_to_kafka(stop_event):
+    db = open_database()
+    producer = Producer({
+        "bootstrap.servers": "localhost:9092",
+        "acks": "all",
+        "enable.idempotence": True,
+        "message.timeout.ms": 30000,
+    })
+
+    try:
+        while not stop_event.is_set():
+            rows = db.execute(
+                "SELECT id, topic, device_id, payload "
+                "FROM outbox ORDER BY id LIMIT ?",
+                (BATCH_SIZE,),
+            ).fetchall()
+
+            if not rows:
+                stop_event.wait(0.1)
+                continue
+
+            confirmed_ids = []
+
+            def delivery_callback(row_id):
+                def on_delivery(error, message):
+                    if error is None:
+                        confirmed_ids.append((row_id,))
+                    else:
+                        print(f"[Kafka] Mesaj păstrat pentru reîncercare: {error}",
+                              flush=True)
+                return on_delivery
+
+            for row_id, topic, device_id, payload in rows:
+                producer.produce(
+                    topic=topic,
+                    key=device_id,
+                    value=payload,
+                    on_delivery=delivery_callback(row_id),
+                )
+
+            # Callback-urile rulează aici. Thread-ul MQTT poate primi în continuare.
+            while producer.flush(0.5) > 0 and not stop_event.is_set():
+                pass
+
+            if confirmed_ids:
+                with db:
+                    db.executemany(
+                        "DELETE FROM outbox WHERE id = ?", confirmed_ids
+                    )
+
+            if len(confirmed_ids) < len(rows):
+                stop_event.wait(1)
+
+    finally:
+        db.close()
+
 
 def main():
-    mqtt_client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
-    mqtt_client.on_connect = on_connect
-    mqtt_client.on_message = on_message
-    
-    mqtt_client.connect(MQTT_BROKER, MQTT_PORT, keepalive=60)
-    print("Pornim Bridge-ul... Apasa Ctrl+C pentru a opri.\n")
-    
+    db = open_database()
+    stop_event = threading.Event()
+
+    client = mqtt.Client(
+        mqtt.CallbackAPIVersion.VERSION2,
+        client_id="smart-city-bridge",
+        clean_session=False,
+        manual_ack=True,
+    )
+
+    def on_connect(client, userdata, flags, reason_code, properties):
+        if reason_code.is_failure:
+            print(f"[MQTT] Conectare respinsa: {reason_code}", flush=True)
+            return
+        client.subscribe(TOPICS)
+        print("[MQTT] Conectat la Mosquitto.", flush=True)
+
+    def on_subscribe(client, userdata, mid, reason_codes, properties):
+        if any(code.is_failure for code in reason_codes):
+            raise RuntimeError(f"Abonare MQTT respinsa: {reason_codes}")
+        print("[MQTT] Abonat la cele 9 topicuri.", flush=True)
+
+    def on_message(client, userdata, message):
+        event = json.loads(message.payload)
+        event["ts_bridge"] = time.time_ns() // 1_000_000
+        payload = json.dumps(event, separators=(",", ":")).encode()
+
+        with db:
+            db.execute(
+                "INSERT INTO outbox(topic, device_id, payload) VALUES (?, ?, ?)",
+                (message.topic, event["device_id"], payload),
+            )
+
+        if message.qos > 0:
+            client.ack(message.mid, message.qos)
+
+    client.on_connect = on_connect
+    client.on_subscribe = on_subscribe
+    client.on_message = on_message
+
+    worker = threading.Thread(target=forward_to_kafka, args=(stop_event,))
+    client.connect("localhost", 1883, keepalive=60)
+    worker.start()
+    next_status = time.monotonic() + 5
+
     try:
-        mqtt_client.loop_forever()
+        while worker.is_alive():
+            rc = client.loop(timeout=0.2)
+            if rc != mqtt.MQTT_ERR_SUCCESS:
+                raise ConnectionError(f"Conexiunea cu Mosquitto s-a intrerupt: {rc}")
+
+            if time.monotonic() >= next_status:
+                pending = db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0]
+                print(f"[Bridge] Mesaje in coada locala: {pending}", flush=True)
+                next_status = time.monotonic() + 5
+
+        raise RuntimeError("Workerul Kafka s-a oprit. Verifica eroarea din terminal.")
+
     except KeyboardInterrupt:
-        kafka_producer.flush()
+        print("\n[Bridge] Oprire. Mesajele neconfirmate raman pe disc.")
+    finally:
+        stop_event.set()
+        worker.join()
+        client.disconnect()
+        db.close()
+
 
 if __name__ == "__main__":
     main()

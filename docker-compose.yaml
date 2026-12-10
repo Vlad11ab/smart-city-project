@@ -54,17 +54,32 @@ services:
       - grafana_data:/var/lib/grafana
 
   publishers:
-    build: .
+    build:
+      context: .
+      dockerfile: dockerfile
     container_name: publishers
     depends_on:
       - mosquitto
+      - kafka
     cap_add:
       - NET_ADMIN
-    command: >
-      sh -c "
-        tc qdisc add dev eth0 root netem delay 20ms loss 1% &&
-        python publishers.py
-      "
+    environment:
+      MQTT_BROKER: mosquitto
+      MQTT_PORT: "1883"
+      KAFKA_BROKER: kafka:29092
+      PUBLISH_MODE: "${PUBLISH_MODE:-mqtt}"
+      SENSOR_COUNT: "${SENSOR_COUNT:-100}"
+      SEED: "${SEED:-1}"
+    command:
+      - sh
+      - -ec
+      - |
+        tc qdisc replace dev eth0 root netem delay 20ms loss 1%
+        if [ "$$PUBLISH_MODE" = "kafka" ]; then
+          exec python -u direct_kafka.py
+        else
+          exec python -u publishers.py
+        fi
 
 volumes:
   influxdb_data:

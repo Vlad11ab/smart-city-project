@@ -1,64 +1,185 @@
+import csv
 import json
 import time
-from confluent_kafka import Consumer
+from datetime import datetime
+from pathlib import Path
+
+from confluent_kafka import Consumer, KafkaException, TIMESTAMP_LOG_APPEND_TIME
 from influxdb_client import InfluxDBClient, Point, WritePrecision
 from influxdb_client.client.write_api import SYNCHRONOUS
+from minute_windows import MinuteWindows
+
+
+BATCH_SIZE = 2000
+BATCH_WAIT_SECONDS = 0.2
 
 KAFKA_CONFIG = {
-    'bootstrap.servers': 'localhost:9092',
-    'group.id': 'smartcity-consumer-group-1',
-    'auto.offset.reset': 'latest'
+    "bootstrap.servers": "localhost:9092",
+    "group.id": "smartcity-consumer-group-1",
+    "auto.offset.reset": "earliest",
+    "enable.auto.commit": False,
 }
+
+TOPICS = [
+    f"{domain}.{zone}"
+    for domain in ("traffic", "air", "weather")
+    for zone in ("z1", "z2", "z3")
+]
 
 INFLUX_URL = "http://localhost:8086"
 INFLUX_TOKEN = "VladLeoMonica"
 INFLUX_ORG = "smartcity"
 INFLUX_BUCKET = "sensors_data"
 
-TOPICS = [
-    f"{domain}.{zone}"
-    for domain in ["traffic", "air", "weather"]
-    for zone in ["z1", "z2", "z3"]
-]
+RESULTS_DIR = Path(__file__).resolve().parent / "results"
+
+
+def now_ms():
+    return time.time_ns() // 1_000_000
+
+
+def make_point(event):
+    return (
+        Point("sensor_raw")
+        .tag("zone", event["zone"])
+        .tag("device_type", event["device_type"])
+        .tag("device_id", event["device_id"])
+        .field("value", float(event["value"]))
+        .field("seq", int(event["seq"]))
+        .time(int(event["ts_device"]), WritePrecision.MS)
+    )
+
+
+def write_batch(write_api, points):
+    for attempt in range(1, 4):
+        try:
+            write_api.write(
+                bucket=INFLUX_BUCKET,
+                org=INFLUX_ORG,
+                record=points,
+            )
+            return
+        except Exception as error:
+            print(f"[InfluxDB] Încercarea {attempt}/3 a eșuat: {error}", flush=True)
+            if attempt == 3:
+                raise
+            time.sleep(attempt)
+
 
 def main():
-    influx_client = InfluxDBClient(url=INFLUX_URL, token=INFLUX_TOKEN, org=INFLUX_ORG)
-    write_api = influx_client.write_api(write_options=SYNCHRONOUS)
-    
+    RESULTS_DIR.mkdir(exist_ok=True)
+    windows = MinuteWindows(RESULTS_DIR / "minute_windows.sqlite3")
+    session = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    csv_path = RESULTS_DIR / f"consumer_{session}.csv"
+
     consumer = Consumer(KAFKA_CONFIG)
-    consumer.subscribe(TOPICS)
-    print("Pornim Consumer-ul... Asteptam mesaje...\n")
-    
+    influx = InfluxDBClient(url=INFLUX_URL, token=INFLUX_TOKEN, org=INFLUX_ORG)
+    write_api = influx.write_api(write_options=SYNCHRONOUS)
+
+    total_written = 0
+    last_status = time.monotonic()
+
     try:
-        while True:
-            msg = consumer.poll(1.0)
-            if msg is None: continue
-            if msg.error(): continue
-                
-            data = json.loads(msg.value().decode('utf-8'))
-            
-            raw_point = (
-                Point("sensor_raw")
-                .tag("zone", data["zone"])
-                .tag("device_type", data["device_type"])
-                .tag("device_id", data["device_id"])
-                .field("value", float(data["value"]))
-                .field("seq", int(data["seq"]))
-                .time(data["ts_device"], WritePrecision.MS)
-            )
-            
-            write_api.write(bucket=INFLUX_BUCKET, org=INFLUX_ORG, record=raw_point)
-            
-            ts_written = int(time.time() * 1000)
-            e2e_latency_ms = ts_written - data["ts_device"]
-            
-            print(f"[InfluxDB] Salvat {data['device_id']} | Val: {data['value']} | Latenta E2E: {e2e_latency_ms} ms")
-            
+        consumer.subscribe(TOPICS)
+
+        with csv_path.open("x", newline="", encoding="utf-8") as file:
+            audit = csv.writer(file)
+            audit.writerow([
+                "device_id", "seq", "topic", "partition", "offset",
+                "ts_device_ms", "ts_bridge_ms", "ts_kafka_append_ms",
+                "ts_consumed_ms", "ts_written_ms", "e2e_ms",
+            ])
+
+            print("[Consumer] Pornit. Aștept mesaje din Kafka.", flush=True)
+            print(f"[CSV] {csv_path}", flush=True)
+
+            while True:
+                messages = consumer.consume(
+                    num_messages=BATCH_SIZE,
+                    timeout=BATCH_WAIT_SECONDS,
+                )
+                if not messages:
+                    continue
+
+                consumed_at = now_ms()
+                points = []
+                rows = []
+                events = []
+
+                for message in messages:
+                    if message.error():
+                        raise KafkaException(message.error())
+
+                    event = json.loads(message.value())
+                    events.append(event)
+                    points.append(make_point(event))
+
+                    timestamp_type, kafka_ts = message.timestamp()
+                    append_at = (
+                        kafka_ts
+                        if timestamp_type == TIMESTAMP_LOG_APPEND_TIME
+                        else ""
+                    )
+
+                    rows.append((
+                        event["device_id"],
+                        int(event["seq"]),
+                        message.topic(),
+                        message.partition(),
+                        message.offset(),
+                        int(event["ts_device"]),
+                        event.get("ts_bridge", ""),
+                        append_at,
+                        consumed_at,
+                    ))
+
+                write_batch(write_api, points)
+                written_at = now_ms()
+
+                for row in rows:
+                    device_ts = row[5]
+                    audit.writerow((*row, written_at, written_at - device_ts))
+                file.flush()
+
+                closed, late = windows.process(
+                    events,
+                    lambda batch: write_batch(write_api, batch),
+                )
+
+                if closed:
+                    print(
+                        f"[Ferestre 1 min] Agregate salvate: {closed}",
+                        flush=True,
+                    )
+
+                if late:
+                    print(
+                        f"[Watermark] Citiri sosite după închiderea ferestrei: {late}",
+                        flush=True,
+                    )
+
+                committed = consumer.commit(asynchronous=False)
+                for partition in committed:
+                    if partition.error:
+                        raise KafkaException(partition.error)
+
+                total_written += len(points)
+
+                if time.monotonic() - last_status >= 5:
+                    print(
+                        f"[InfluxDB] Ultimul lot: {len(points)} puncte | "
+                        f"Total scrise în sesiune: {total_written}",
+                        flush=True,
+                    )
+                    last_status = time.monotonic()
+
     except KeyboardInterrupt:
-        print("\nOprim Consumer-ul...")
+        print("\n[Consumer] Oprit.")
     finally:
         consumer.close()
-        influx_client.close()
+        influx.close()
+        windows.close()
+
 
 if __name__ == "__main__":
     main()
