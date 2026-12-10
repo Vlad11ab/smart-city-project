@@ -1,3 +1,6 @@
+import os
+TOPIC_PREFIX = os.getenv("TOPIC_PREFIX", "")
+
 import csv
 import json
 import time
@@ -21,7 +24,7 @@ KAFKA_CONFIG = {
 }
 
 TOPICS = [
-    f"{domain}.{zone}"
+    f"{TOPIC_PREFIX}{domain}.{zone}"
     for domain in ("traffic", "air", "weather")
     for zone in ("z1", "z2", "z3")
 ]
@@ -89,6 +92,8 @@ def main():
                 "ts_device_ms", "ts_bridge_ms", "ts_kafka_append_ms",
                 "ts_consumed_ms", "ts_written_ms", "e2e_ms",
             ])
+
+            file.flush()
 
             print("[Consumer] Pornit. Aștept mesaje din Kafka.", flush=True)
             print(f"[CSV] {csv_path}", flush=True)
@@ -158,10 +163,28 @@ def main():
                         flush=True,
                     )
 
-                committed = consumer.commit(asynchronous=False)
-                for partition in committed:
-                    if partition.error:
-                        raise KafkaException(partition.error)
+                try:
+                    committed = consumer.commit(asynchronous=False)
+                    for partition in committed:
+                        if partition.error:
+                            raise KafkaException(partition.error)
+
+                except KafkaException as error:
+                    print(
+                        f"[Recovery] Commit failed: {error}",
+                        flush=True,
+                    )
+
+                    consumer.close()
+                    time.sleep(2)
+
+                    consumer = Consumer(KAFKA_CONFIG)
+                    consumer.subscribe(TOPICS)
+
+                    print(
+                        "[Recovery] Consumer reconnected.",
+                        flush=True,
+                    )
 
                 total_written += len(points)
 

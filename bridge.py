@@ -1,4 +1,8 @@
+import os
+TOPIC_PREFIX = os.getenv("TOPIC_PREFIX", "")
+
 import json
+import csv
 import sqlite3
 import threading
 import time
@@ -10,9 +14,14 @@ from confluent_kafka import Producer
 
 DB_PATH = Path(__file__).with_name("bridge_queue.sqlite3")
 BATCH_SIZE = 200
+DELIVERY_MODE = os.getenv("DELIVERY_MODE", "at_least_once")
+
+if DELIVERY_MODE not in ("at_most_once", "at_least_once"):
+    raise ValueError("Unsupported delivery mode")
+
 
 TOPICS = [
-    (f"{domain}.{zone}", 1)
+    (f"{TOPIC_PREFIX}{domain}.{zone}", 1)
     for domain in ("traffic", "air", "weather")
     for zone in ("z1", "z2", "z3")
 ]
@@ -37,12 +46,23 @@ def open_database():
 
 def forward_to_kafka(stop_event):
     db = open_database()
-    producer = Producer({
+    config = {
         "bootstrap.servers": "localhost:9092",
         "acks": "all",
         "enable.idempotence": True,
         "message.timeout.ms": 30000,
-    })
+    }
+
+    if DELIVERY_MODE == "at_most_once":
+        config.update({
+            "acks": "0",
+            "enable.idempotence": False,
+            "retries": 0,
+            "message.timeout.ms": 1000,
+        })
+
+    producer = Producer(config)
+    print(f"[Delivery] {DELIVERY_MODE}", flush=True)
 
     try:
         while not stop_event.is_set():
@@ -55,6 +75,13 @@ def forward_to_kafka(stop_event):
             if not rows:
                 stop_event.wait(0.1)
                 continue
+
+            if DELIVERY_MODE == "at_most_once":
+                with db:
+                    db.executemany(
+                        "DELETE FROM outbox WHERE id = ?",
+                        [(row[0],) for row in rows],
+                    )
 
             confirmed_ids = []
 
@@ -79,7 +106,7 @@ def forward_to_kafka(stop_event):
             while producer.flush(0.5) > 0 and not stop_event.is_set():
                 pass
 
-            if confirmed_ids:
+            if confirmed_ids and DELIVERY_MODE != "at_most_once":
                 with db:
                     db.executemany(
                         "DELETE FROM outbox WHERE id = ?", confirmed_ids
@@ -96,9 +123,25 @@ def main():
     db = open_database()
     stop_event = threading.Event()
 
+    audit_path = os.getenv("FAULT_AUDIT")
+    audit_file = None
+    audit_writer = None
+
+    if audit_path:
+        audit_file = open(
+            audit_path, "w", newline=""
+        )
+        audit_writer = csv.writer(audit_file)
+        audit_writer.writerow([
+            "device_id", "seq", "ts_device",
+            "ts_bridge"
+        ])
+        audit_file.flush()
+
+
     client = mqtt.Client(
         mqtt.CallbackAPIVersion.VERSION2,
-        client_id="smart-city-bridge",
+        client_id=f"smart-city-bridge{TOPIC_PREFIX}",
         clean_session=False,
         manual_ack=True,
     )
@@ -125,6 +168,15 @@ def main():
                 "INSERT INTO outbox(topic, device_id, payload) VALUES (?, ?, ?)",
                 (message.topic, event["device_id"], payload),
             )
+
+        if audit_writer is not None:
+            audit_writer.writerow([
+                event["device_id"],
+                event["seq"],
+                event["ts_device"],
+                event["ts_bridge"],
+            ])
+            audit_file.flush()
 
         if message.qos > 0:
             client.ack(message.mid, message.qos)
@@ -157,6 +209,9 @@ def main():
         stop_event.set()
         worker.join()
         client.disconnect()
+
+        if audit_file is not None:
+            audit_file.close()
         db.close()
 
 

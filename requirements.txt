@@ -3,3 +3,4 @@ confluent-kafka
 influxdb-client
 
 matplotlib
+fastavro

@@ -70,6 +70,7 @@ services:
       PUBLISH_MODE: "${PUBLISH_MODE:-mqtt}"
       SENSOR_COUNT: "${SENSOR_COUNT:-100}"
       SEED: "${SEED:-1}"
+      TOPIC_PREFIX: "${TOPIC_PREFIX:-}"
     command:
       - sh
       - -ec

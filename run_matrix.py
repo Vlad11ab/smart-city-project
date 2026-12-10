@@ -1,3 +1,4 @@
+import os
 
 import time
 import subprocess
@@ -23,10 +24,10 @@ def wait_for_all():
         rows = [
             line.split()
             for line in output.splitlines()
-            if line.startswith("smartcity-consumer-group-1 ")
+            if line.startswith("smartcity-consumer-group-1 ") and len(line.split()) >= 6 and line.split()[1] in {f"{os.getenv(chr(84)+chr(79)+chr(80)+chr(73)+chr(67)+chr(95)+chr(80)+chr(82)+chr(69)+chr(70)+chr(73)+chr(88), chr(0)).strip(chr(0))}{d}.{z}" for d in ("traffic", "air", "weather") for z in ("z1", "z2", "z3")}
         ]
 
-        if len(rows) == 54 and all(
+        if len(rows) == int(os.getenv("EXPECTED_PARTITIONS", "54")) and all(
             len(row) >= 6 and row[5].isdigit()
             for row in rows
         ):

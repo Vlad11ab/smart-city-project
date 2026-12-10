@@ -1,3 +1,6 @@
+import os
+TOPIC_PREFIX = os.getenv("TOPIC_PREFIX", "")
+
 
 import asyncio
 import json
@@ -104,7 +107,7 @@ async def run_sensor(sensor_num, client):
     zone = ZONES[(sensor_num // len(DOMAINS)) % len(ZONES)]
 
     device_id = f"{domain}_{zone}_dev{sensor_num:03d}"
-    topic = f"{domain}.{zone}"
+    topic = f"{TOPIC_PREFIX}{domain}.{zone}"
     interval = 1.0 / RATES[domain]
     rng = random.Random(SEED * 100_000 + sensor_num)
 

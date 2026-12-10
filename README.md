@@ -318,3 +318,66 @@ Experimental conclusions are limited to the tested configurations and available 
 https://github.com/Vlad11ab/smart-city-project
 
 Developed as part of the Data Communications course, academic year 2026–2027.
+
+##Experimental Evaluation
+
+The experimental evaluation includes four main categories:
+
+- MQTT versus Direct Kafka: 30 experiments.
+- Kafka partition scaling (3, 6 and 12 partitions): 10 additional experiments.
+- Fault tolerance: 10 experiments.
+- JSON versus Avro serialization: 5 planned experiments.
+
+Each configuration is evaluated using five repetitions.
+
+### Experimental Scripts
+
+| Script | Purpose |
+|---|---|
+| `run_matrix.py` | Core experimental matrix |
+| `run_partitions.py` | Partition scaling experiments |
+| `run_fault.py` | Kafka interruption experiments |
+| `run_avro.py` | Avro serialization experiments |
+| `analyze_results.py` | Core statistical analysis |
+| `analyze_partitions.py` | Partition statistical analysis |
+| `analyze_fault.py` | Fault tolerance analysis |
+| `analyze_avro.py` | JSON and Avro comparison |
+| `plot_results.py` | Core performance graphs |
+| `plot_partitions.py` | Partition performance graphs |
+
+### Fault Tolerance Results
+
+The fault tolerance experiments use 300 simulated sensors and a 10-second Kafka interruption implemented using Docker pause and unpause.
+
+| Metric | At-most-once | At-least-once |
+|---|---:|---:|
+| Input messages | 102415 | 102440 |
+| Missing messages | 1707 | 0 |
+| Duplicate messages | 66 | 242 |
+| Mean missing percentage | 1.6663% | 0% |
+
+At-least-once delivery showed better message preservation under the tested conditions, with the trade-off of possible duplicate messages.
+
+### Partition Scaling Results
+
+Six partitions per topic provided the lowest observed mean, P95 and P99 latency at 1000 sensors. Increasing the number of partitions to twelve did not improve throughput at the tested load.
+
+### Avro Serialization
+
+The Avro implementation uses a predefined schema and binary serialization between the MQTT bridge and Kafka consumer. MQTT publishers continue to use JSON.
+
+The comparison measures payload size, throughput and end-to-end latency.
+
+### Limitations
+
+- Exactly-once transactional delivery was not implemented.
+- Kafka operates with a single broker and replication factor 1.
+- Fault experiments simulate temporary broker unavailability rather than permanent broker failure.
+- Message preservation is evaluated relative to messages received by the MQTT bridge.
+- Avro payload measurements exclude network protocol overhead.
+- The Avro experiments do not run the separate metrics monitor used in the original JSON experiments.
+- Results are specific to the tested hardware, workload and configuration.
+
+### Experimental Data
+
+Experimental summaries, measurement files and graphs are provided in `docs/experimental_results/`.

@@ -1,0 +1,15 @@
+{
+  "type": "record",
+  "name": "SensorReading",
+  "namespace": "smartcity",
+  "fields": [
+    {"name": "zone", "type": "string"},
+    {"name": "device_type", "type": "string"},
+    {"name": "device_id", "type": "string"},
+    {"name": "seq", "type": "long"},
+    {"name": "ts_device", "type": "long"},
+    {"name": "value", "type": "double"},
+    {"name": "padding", "type": "string", "default": ""},
+    {"name": "ts_bridge", "type": ["null", "long"], "default": null}
+  ]
+}

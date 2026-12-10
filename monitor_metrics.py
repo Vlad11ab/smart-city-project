@@ -1,3 +1,6 @@
+import os
+TOPIC_PREFIX = os.getenv("TOPIC_PREFIX", "")
+
 
 import csv
 import math
@@ -23,7 +26,7 @@ INFLUX_BUCKET = "sensors_data"
 GROUP_ID = "smartcity-consumer-group-1"
 
 TOPICS = [
-    f"{domain}.{zone}"
+    f"{TOPIC_PREFIX}{domain}.{zone}"
     for domain in ("traffic", "air", "weather")
     for zone in ("z1", "z2", "z3")
 ]
